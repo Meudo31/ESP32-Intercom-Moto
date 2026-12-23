@@ -17,6 +17,10 @@
 //   A : court = lecture / pause, long = couper / rétablir le micro
 //   B : court = volume +, long = piste suivante
 //   C : court = volume -, long = piste précédente
+//
+// Réglages par l'appli Android « Mes modules ESP32 » (Bluetooth Low Energy, en plus de la musique) :
+// volume, micro, sensibilité VOX, gain du micro, baisse de la musique, groupe et canal. Ils sont
+// gardés en mémoire (NVS) et remplacent les valeurs de config.h. Voir appli.h pour le protocole.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -28,6 +32,8 @@
 #include "bouton.h"
 #include "ulaw.h"
 #include "config.h"
+#include <Preferences.h>
+#include "appli.h"
 
 // ---------- Broches (identiques aux étapes 1 et 2) ----------
 #define BROCHE_I2S_BCLK  26
@@ -74,10 +80,35 @@ volatile uint32_t paquetsRecus = 0, paquetsPerdus = 0, paquetsEnvoyes = 0;
 volatile int32_t niveauMicro = 0;
 volatile bool enEmission = false;
 
+// Réglages modifiables par l'appli (valeurs de départ : config.h, puis celles gardées en NVS)
+volatile int32_t seuilVox = SEUIL_VOX;
+volatile int32_t gainMicro = GAIN_MICRO;
+volatile int32_t musiquePendantVoix = MUSIQUE_PENDANT_VOIX;
+uint8_t groupeIntercom = GROUPE_INTERCOM;
+uint8_t canalWifi = CANAL_WIFI;
+Preferences reglages;
+
 void appliquerVolume(int nouveau) {
   volume = constrain(nouveau, 0, 100);
   gainQ15 = (int32_t)volume * volume * 32768 / 10000;
   Serial.printf("Volume : %d %%\n", volume);
+}
+
+void chargerLesReglages() {
+  reglages.begin("intercom", true);
+  volume             = reglages.getInt("volume", VOLUME_DEPART);
+  seuilVox           = reglages.getInt("seuil", SEUIL_VOX);
+  gainMicro          = reglages.getInt("gain", GAIN_MICRO);
+  musiquePendantVoix = reglages.getInt("baisse", MUSIQUE_PENDANT_VOIX);
+  groupeIntercom     = reglages.getUChar("groupe", GROUPE_INTERCOM);
+  canalWifi          = reglages.getUChar("canal", CANAL_WIFI);
+  reglages.end();
+}
+
+void garderUnReglage(const char* cle, int valeur) {
+  reglages.begin("intercom", false);
+  reglages.putInt(cle, valeur);
+  reglages.end();
 }
 
 // ---------- Initialisation I2S ----------
@@ -154,7 +185,7 @@ void paquetRecu(const uint8_t* mac, const uint8_t* donnees, int taille) {
   static uint16_t numeroAttendu = 0;
   if (taille != sizeof(Paquet)) return;
   const Paquet* p = (const Paquet*)donnees;
-  if (p->magie != MAGIE || p->groupe != GROUPE_INTERCOM) return;
+  if (p->magie != MAGIE || p->groupe != groupeIntercom) return;
 
   uint32_t maintenant = millis();
   if (maintenant - dernierPaquetMs < 1000 && p->numero != numeroAttendu) {
@@ -173,7 +204,7 @@ void initRadio() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   // Avec le Bluetooth actif, le Wi-Fi doit garder son économie d'énergie (WIFI_PS_NONE est refusé).
-  esp_wifi_set_channel(CANAL_WIFI, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_channel(canalWifi, WIFI_SECOND_CHAN_NONE);
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("Erreur : ESP-NOW ne démarre pas");
@@ -183,11 +214,11 @@ void initRadio() {
 
   esp_now_peer_info_t pair = {};
   memcpy(pair.peer_addr, DIFFUSION, 6);
-  pair.channel = CANAL_WIFI;
+  pair.channel = canalWifi;
   pair.ifidx = WIFI_IF_STA;
   pair.encrypt = false;
   esp_now_add_peer(&pair);
-  Serial.printf("ESP-NOW prêt, canal %d, groupe %d\n", CANAL_WIFI, GROUPE_INTERCOM);
+  Serial.printf("ESP-NOW prêt, canal %d, groupe %d\n", canalWifi, groupeIntercom);
 }
 
 // ---------- Tâche micro : identique à l'étape 2, en VOX ----------
@@ -195,7 +226,7 @@ void tacheMicro(void*) {
   static int32_t brut[ECH_PAR_PAQUET];
   Paquet paquet;
   paquet.magie = MAGIE;
-  paquet.groupe = GROUPE_INTERCOM;
+  paquet.groupe = groupeIntercom;
   uint16_t numero = 0;
   int32_t precedent = 0, filtre = 0;
   uint32_t finVoxMs = 0;
@@ -210,14 +241,14 @@ void tacheMicro(void*) {
       int32_t x = brut[i] >> 14;
       filtre = x - precedent + ((filtre * 252) >> 8);
       precedent = x;
-      int32_t v = constrain((filtre >> 2) * GAIN_MICRO, -32767, 32767);
+      int32_t v = constrain((filtre >> 2) * gainMicro, -32767, 32767);
       somme += abs(v);
       paquet.son[i] = ulawEncoder((int16_t)v);
     }
     niveauMicro = somme / ECH_PAR_PAQUET;
 
     uint32_t maintenant = millis();
-    if (niveauMicro > SEUIL_VOX) finVoxMs = maintenant + MAINTIEN_VOX_MS;
+    if (niveauMicro > seuilVox) finVoxMs = maintenant + MAINTIEN_VOX_MS;
     bool parle = !microCoupe && (int32_t)(finVoxMs - maintenant) > 0;
     enEmission = parle;
     if (parle) {
@@ -292,7 +323,7 @@ void tacheSortie(void*) {
 
     // Baisse de la musique quand l'autre parle, en douceur
     bool voixActive = millis() - dernierPaquetMs < DUREE_VOIX_MS;
-    int32_t cible = voixActive ? (int32_t)MUSIQUE_PENDANT_VOIX * 32768 / 100 : 32768;
+    int32_t cible = voixActive ? (int32_t)musiquePendantVoix * 32768 / 100 : 32768;
 
     uint32_t freq = frequenceSortie;
     int32_t g = gainQ15;
@@ -318,7 +349,8 @@ void setup() {
   boutonA.begin();
   boutonB.begin();
   boutonC.begin();
-  appliquerVolume(VOLUME_DEPART);
+  chargerLesReglages();
+  appliquerVolume(volume);
 
   initHautParleur();
   initMicro();
@@ -327,11 +359,18 @@ void setup() {
   a2dp.set_stream_reader(recevoirMusique, false);  // false : c'est nous qui gérons l'I2S
   a2dp.set_sample_rate_callback(changerFrequence);
   a2dp.set_on_connection_state_changed(connexionChangee);
+#if REGLAGES_PAR_APPLI
+  // Bluetooth classique (musique) ET Bluetooth Low Energy (appli) : il faut garder les deux modes.
+  a2dp.set_default_bt_mode(ESP_BT_MODE_BTDM);
+#endif
   a2dp.start(NOM_BLUETOOTH);
+#if REGLAGES_PAR_APPLI
+  demarrerLaLiaisonAvecLAppli();
+#endif
 
   xTaskCreatePinnedToCore(tacheMicro, "micro", 6144, nullptr, 5, nullptr, 1);
   xTaskCreatePinnedToCore(tacheSortie, "sortie", 6144, nullptr, 6, nullptr, 1);
-  Serial.printf("Prêt : « %s » en Bluetooth, intercom groupe %d\n", NOM_BLUETOOTH, GROUPE_INTERCOM);
+  Serial.printf("Prêt : « %s » en Bluetooth, intercom groupe %d\n", NOM_BLUETOOTH, groupeIntercom);
   Serial.printf("Mémoire libre : %u octets\n", ESP.getFreeHeap());
 }
 
@@ -348,12 +387,12 @@ void loop() {
     default: break;
   }
   switch (boutonB.lire()) {
-    case Appui::COURT: appliquerVolume(volume + 10); break;
+    case Appui::COURT: appliquerVolume(volume + 10); garderUnReglage("volume", volume); break;
     case Appui::LONG:  a2dp.next(); break;
     default: break;
   }
   switch (boutonC.lire()) {
-    case Appui::COURT: appliquerVolume(volume - 10); break;
+    case Appui::COURT: appliquerVolume(volume - 10); garderUnReglage("volume", volume); break;
     case Appui::LONG:  a2dp.previous(); break;
     default: break;
   }
@@ -371,5 +410,8 @@ void loop() {
                   (unsigned long)paquetsEnvoyes, (unsigned long)paquetsRecus,
                   (unsigned long)paquetsPerdus, (unsigned)musique.disponible());
   }
+#if REGLAGES_PAR_APPLI
+  serviceDeLAppli();
+#endif
   delay(5);
 }

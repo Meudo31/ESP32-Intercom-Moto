@@ -1,0 +1,54 @@
+name: Compilation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # pour publier les firmwares dans la release « intercom-test »
+    strategy:
+      fail-fast: false
+      matrix:
+        etape: [etape-1-musique, etape-2-intercom, etape-3-musique-et-intercom]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ matrix.etape }}-${{ hashFiles(format('{0}/platformio.ini', matrix.etape)) }}
+      - run: pip install platformio "esptool<5"
+      - name: config.h d'exemple (le vrai n'est pas dans le dépôt)
+        run: cp ${{ matrix.etape }}/include/config.example.h ${{ matrix.etape }}/include/config.h
+      - name: Compiler
+        run: pio run -d ${{ matrix.etape }}
+      - name: Rassembler (application seule + image complète à flasher à 0x0)
+        run: |
+          B=${{ matrix.etape }}/.pio/build/esp32
+          mkdir -p out
+          cp $B/firmware.bin out/${{ matrix.etape }}.bin
+          python -m esptool --chip esp32 merge_bin -o out/${{ matrix.etape }}-complet-0x0.bin \
+            0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin \
+            0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin \
+            0x10000 $B/firmware.bin
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.etape }}
+          path: out
+      # Lien direct, sans compte GitHub : release « intercom-test » (remplacée à chaque compilation)
+      - name: Publier dans la release « intercom-test »
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view intercom-test >/dev/null 2>&1 || gh release create intercom-test --prerelease \
+            --title "Intercom : firmwares de test" --notes "Compilés automatiquement."
+          gh release upload intercom-test out/*.bin --clobber
